@@ -11,6 +11,13 @@ renames that section to the new version.
 
 ## [Unreleased]
 
+## [2.1.3] - 2026-12-11
+
+A patch release exposing the entity version as a server-managed read-only property of the built-in
+`Versionable` trait and re-deriving all mapping-source members of a `Versionable` aggregate when
+its version advances. Because the immutable `Versionable` trait schema changes, pre-existing
+databases should be recreated (no Flyway schema migration is required).
+
 ### Added
 
 - **Server-managed `version` property on `Versionable` entities.** The built-in `Versionable` trait
