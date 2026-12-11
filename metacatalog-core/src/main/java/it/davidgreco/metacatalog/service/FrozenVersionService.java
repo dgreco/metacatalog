@@ -50,9 +50,9 @@ import org.springframework.transaction.support.TransactionTemplate;
  * belonging to it. The derived entities are not cloned but derived afresh from the cloned parts
  * with the current mapping rules, which makes every copy complete and runnable.
  *
- * <p>Consecutive versions that differ only in run results would give identical copies, so they
- * share one: a provisioning run records versions as statuses change but makes no new copy. A copy
- * is made only when a version changes the parts, their values or their links.
+ * <p>Consecutive versions recorded by an earlier release that differ only in run results would give
+ * identical copies, so they share one; a copy is made only when a version changes the parts, their
+ * values or their links.
  *
  * <p>The current version is never copied: it is the live aggregate itself.
  */

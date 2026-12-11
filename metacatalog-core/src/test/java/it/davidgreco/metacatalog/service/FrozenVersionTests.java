@@ -310,34 +310,67 @@ class FrozenVersionTests extends CommonServiceTestingSupport {
   }
 
   @Test
-  void runResultsAreNotCopiedAndStatusOnlyVersionsShareACopy() {
+  void runResultsRecordNoVersionAndLegacyStatusOnlyVersionsShareACopy() {
     var live = aggregate("shared");
     entityService()
         .updateValues(
             rootId(live),
             "{\"name\":\"shared\",\"provisioningStatus\":\"PROVISIONED\",\"provisioningResult\":\"ok\"}");
-    var v1Copy = freezeFirstVersionAfterStatus(live);
     entityService()
         .updateValues(
             rootId(live),
             "{\"name\":\"shared\",\"provisioningStatus\":\"UNPROVISIONED\",\"provisioningResult\":\"ok\"}");
     entityService().updateValues(rootId(live), "{\"name\":\"shared\"}");
 
-    var versions = versions(live);
-    // v1 = creation, v2 = PROVISIONED, v3 = UNPROVISIONED, v4 = plain again: v1 and v2 differ only
-    // in run results, so they share a copy, and so do v3.
-    assertEquals(List.of(1, 2, 3, 4), versions.stream().map(EntityVersion::getVersion).toList());
-    assertEquals(v1Copy, versions.get(1).getFrozenRootId());
-    assertEquals(v1Copy, versions.get(2).getFrozenRootId());
+    assertEquals(
+        List.of(1),
+        versions(live).stream().map(EntityVersion::getVersion).toList(),
+        "run-field writes record no new version");
+
+    // Re-populate provisioningStatus on the live root, then make a real edit so v1 is frozen: the
+    // copy starts with no run results of its own.
+    entityService()
+        .updateValues(
+            rootId(live),
+            "{\"name\":\"shared\",\"provisioningStatus\":\"PROVISIONED\",\"provisioningResult\":\"ok\"}");
+    var v1Copy = freezeFirstVersion(live);
+    assertEquals(List.of(1, 2), versions(live).stream().map(EntityVersion::getVersion).toList());
     assertFalse(
         entityService().read(v1Copy).getValues().has("provisioningStatus"),
         "a copy starts with no run results of its own");
-  }
 
-  private String freezeFirstVersionAfterStatus(AggregateService.Aggregate live) {
-    var first = versions(live).getFirst();
-    assertNotNull(first.getFrozenRootId());
-    return first.getFrozenRootId();
+    // Legacy status-only snapshots recorded by an earlier release still share one copy when frozen,
+    // and deleting the first sharer renumbers the shared copy to the remaining one.
+    var versionRepo =
+        getApplicationContext()
+            .getBean(it.davidgreco.metacatalog.repository.EntityVersionRepository.class);
+    var v2 = versions(live).getLast();
+    var legacyTree = (com.fasterxml.jackson.databind.node.ObjectNode) v2.getAggregate().deepCopy();
+    ((com.fasterxml.jackson.databind.node.ObjectNode) legacyTree.get("values"))
+        .put("provisioningStatus", "PROVISIONED");
+    var legacy = new EntityVersion();
+    legacy.setEntity(entityService().read(rootId(live)));
+    legacy.setVersion(3);
+    legacy.setValues(legacyTree.get("values").deepCopy());
+    legacy.setEntityTypeVersion(v2.getEntityTypeVersion());
+    legacy.setPreviousVersionId(v2.getId());
+    legacy.setCreatedAt(java.time.Instant.now());
+    legacy.setAggregate(legacyTree);
+    versionRepo.save(legacy);
+
+    // A no-op write on a part against a legacy latest snapshot holding run fields records nothing;
+    // a real rename records v4 and freezes v2 and v3 onto a single shared copy.
+    entityService().update(mappedPartId(live), "{\"name\":\"m2\"}");
+    assertEquals(List.of(1, 2, 3), versions(live).stream().map(EntityVersion::getVersion).toList());
+    entityService().update(mappedPartId(live), "{\"name\":\"m3\"}");
+    var afterLegacyFreeze = versions(live);
+    assertEquals(
+        List.of(1, 2, 3, 4), afterLegacyFreeze.stream().map(EntityVersion::getVersion).toList());
+    var v2Copy = afterLegacyFreeze.get(1).getFrozenRootId();
+    assertNotNull(v2Copy);
+    assertEquals(v2Copy, afterLegacyFreeze.get(2).getFrozenRootId());
+    entityService().deleteVersion(rootId(live), 2);
+    assertEquals(3, entityService().read(v2Copy).getFrozenVersion());
   }
 
   @Test

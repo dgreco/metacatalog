@@ -25,8 +25,9 @@ public interface EntityService extends CommonService<Entity, String> {
   /**
    * Updates the values of an existing entity.
    *
-   * <p>If the entity's type carries the built-in {@code Versionable} trait and the values change, a
-   * new version is recorded.
+   * <p>If the entity's type carries the built-in {@code Versionable} trait and the authored values
+   * change (ignoring {@link it.davidgreco.metacatalog.entity.BuiltInCapability#runFields()}), a new
+   * version is recorded.
    *
    * <p>Entities whose type is the target of a mapping relationship cannot be updated through this
    * method — they are managed exclusively by the mapping/provisioning subsystem.
@@ -38,7 +39,9 @@ public interface EntityService extends CommonService<Entity, String> {
 
   /**
    * Updates the values of an existing entity without enforcing mapping-target restrictions or
-   * emitting lifecycle events. Versioning still applies, exactly as for {@link #update}.
+   * emitting lifecycle events. Versioning still applies, exactly as for {@link #update}: writes
+   * limited to {@link it.davidgreco.metacatalog.entity.BuiltInCapability#runFields()} record no new
+   * version.
    *
    * <p>This is intended for internal system use (e.g. the provisioning task writing back {@code
    * provisioningStatus}/{@code provisioningResult} to a mapped entity). User-facing updates must go
@@ -96,7 +99,8 @@ public interface EntityService extends CommonService<Entity, String> {
    * Lists the version history of an entity, oldest first.
    *
    * <p>Only entities whose type carries the built-in {@code Versionable} trait have one. The last
-   * element equals the live entity.
+   * element equals the live entity, apart from any {@link
+   * it.davidgreco.metacatalog.entity.BuiltInCapability#runFields()} written since.
    *
    * @param entityId the entity ID
    * @return the snapshots, empty if the entity has never been versioned

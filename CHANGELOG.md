@@ -11,6 +11,16 @@ renames that section to the new version.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Lifecycle runs no longer increase an asset's or aggregate's version.** Provisioning,
+  unprovisioning, authorizing and rejecting write operational outcomes (`provisioningStatus`,
+  `provisioningResult`, `authorizationStatus`, `authorizationResult`, `effectiveGrants`), not edits
+  to the asset. Each status write on a resource or on the root previously recorded a new version of
+  a `Versionable` root; writes limited to capability run fields now leave the version unchanged and
+  are omitted from recorded snapshots, while past snapshots recorded by earlier releases continue to
+  compare and freeze cleanly.
+
 ## [2.1.1] - 2026-11-15
 
 A maintenance release: dependency and build-plugin upgrades, with no change in behaviour, API,
