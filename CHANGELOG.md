@@ -11,6 +11,11 @@ renames that section to the new version.
 
 ## [Unreleased]
 
+## [2.1.2] - 2026-12-11
+
+A patch release fixing spurious version bumps during lifecycle runs, with no change to the REST
+contract, database schema or configuration. A 2.1.x database runs on it as it is.
+
 ### Fixed
 
 - **Lifecycle runs no longer increase an asset's or aggregate's version.** Provisioning,
@@ -209,7 +214,8 @@ SPARQL endpoint, an Iceberg REST catalog and a Hive Metastore.
 - **Operations.** Container images for the three applications (amd64 and arm64), Docker Compose
   stacks for local and demo use, Kubernetes manifests, and identical CI on GitLab and GitHub.
 
-[Unreleased]: https://github.com/dgreco/metacatalog/compare/v2.1.1...HEAD
+[Unreleased]: https://github.com/dgreco/metacatalog/compare/v2.1.2...HEAD
+[2.1.2]: https://github.com/dgreco/metacatalog/compare/v2.1.1...v2.1.2
 [2.1.1]: https://github.com/dgreco/metacatalog/compare/v2.1.0...v2.1.1
 [2.1.0]: https://github.com/dgreco/metacatalog/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/dgreco/metacatalog/compare/v1.0.1...v2.0.0
