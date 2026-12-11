@@ -87,7 +87,7 @@ public class MappingUpdaterService {
       return;
     }
     var createdEvents =
-        entityLifeCycleEventRepository.findByEventTypeAndEventStatus(
+        entityLifeCycleEventRepository.findByEventTypeAndEventStatusOrderByIdAsc(
             EntityLifeCycleEvent.ENTITY_SOURCE_CREATED, EntityLifeCycleEvent.STATUS_PENDING);
     log.debug("Found {} SOURCE_CREATED PENDING events", createdEvents.size());
     createdEvents.forEach(
@@ -113,7 +113,7 @@ public class MappingUpdaterService {
           }
         });
     var updatedEvents =
-        entityLifeCycleEventRepository.findByEventTypeAndEventStatus(
+        entityLifeCycleEventRepository.findByEventTypeAndEventStatusOrderByIdAsc(
             EntityLifeCycleEvent.ENTITY_SOURCE_UPDATED, EntityLifeCycleEvent.STATUS_PENDING);
     log.debug("Found {} SOURCE_UPDATED PENDING events", updatedEvents.size());
     updatedEvents.forEach(

@@ -5,6 +5,7 @@ import static it.davidgreco.metacatalog.service.ServiceUtils.NOT_FOUND;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import it.davidgreco.metacatalog.common.JsonUtils;
 import it.davidgreco.metacatalog.entity.BuiltInCapability;
 import it.davidgreco.metacatalog.entity.BuiltInTraits;
@@ -99,6 +100,12 @@ public class EntityServiceImpl implements EntityService {
                               + "; cannot pin a new entity to it"));
 
       var valuesJsonNode = jsonUtils.jsonMapper().readTree(values);
+      if (EntityVersionRecorder.admitsVersionField(currentVersion)
+          && valuesJsonNode instanceof ObjectNode object) {
+        // Versionable's `version` is server-managed: ignore any client-supplied value so
+        // recordCreated stamps 1 unambiguously.
+        object.remove(BuiltInTraits.VERSION_FIELD);
+      }
       SchemaValidationError.validateOrThrow(
           jsonUtils.schemaOf(currentVersion.getSchema()), valuesJsonNode);
       var typedEntity = new Entity();
@@ -178,9 +185,10 @@ public class EntityServiceImpl implements EntityService {
             ENTITY_WITH_ID + entityId + " is an instance of a mapping target entity type");
 
       var valuesJsonNode = jsonUtils.jsonMapper().readTree(values);
+      var previousValues = entity.getValues();
+      preserveServerVersion(entity, previousValues, valuesJsonNode, true);
       var schema = entity.getEntityTypeVersion().getSchema();
       SchemaValidationError.validateOrThrow(jsonUtils.schemaOf(schema), valuesJsonNode);
-      var previousValues = entity.getValues();
       entity.setValues(valuesJsonNode);
       entityRepository.save(entity);
       entityVersionRecorder.recordUpdated(entity, previousValues, entity.getEntityTypeVersion());
@@ -231,10 +239,14 @@ public class EntityServiceImpl implements EntityService {
               .findById(entityId)
               .orElseThrow(() -> new NotFoundException(ENTITY_WITH_ID + entityId + NOT_FOUND));
       var valuesJsonNode = jsonUtils.jsonMapper().readTree(values);
+      var previousValues = entity.getValues();
+      // On a live entity `version` is owned by EntityVersionRecorder; on a frozen copy an omitted
+      // `version` keeps the copy's version, while an explicit different one is left for
+      // checkOnlyRunFieldsChange to reject.
+      preserveServerVersion(entity, previousValues, valuesJsonNode, !entity.isFrozen());
       if (entity.isFrozen()) checkOnlyRunFieldsChange(entity, valuesJsonNode);
       var schema = entity.getEntityTypeVersion().getSchema();
       SchemaValidationError.validateOrThrow(jsonUtils.schemaOf(schema), valuesJsonNode);
-      var previousValues = entity.getValues();
       entity.setValues(valuesJsonNode);
       entityRepository.save(entity);
       entityVersionRecorder.recordUpdated(entity, previousValues, entity.getEntityTypeVersion());
@@ -242,6 +254,16 @@ public class EntityServiceImpl implements EntityService {
     } catch (JsonProcessingException e) {
       throw new ServiceError(e.getMessage());
     }
+  }
+
+  private static void preserveServerVersion(
+      Entity entity, JsonNode previousValues, JsonNode incoming, boolean overwrite) {
+    if (!(incoming instanceof ObjectNode object)
+        || !EntityVersionRecorder.admitsVersionField(entity.getEntityTypeVersion())) return;
+    if (!overwrite && object.has(BuiltInTraits.VERSION_FIELD)) return;
+    var current = previousValues == null ? null : previousValues.get(BuiltInTraits.VERSION_FIELD);
+    if (current == null) object.remove(BuiltInTraits.VERSION_FIELD);
+    else object.set(BuiltInTraits.VERSION_FIELD, current);
   }
 
   private static void checkOnlyRunFieldsChange(Entity entity, JsonNode values) {

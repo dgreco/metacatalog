@@ -238,6 +238,11 @@ public class CoreConfig {
    *     aggregate root above a changed part and to read an aggregate's tree
    * @param mappingEntityRelationshipRepository the mapping relationship repository, used likewise
    *     for the entities derived from an aggregate's members
+   * @param mappingEntityTypeRelationshipRepository the mapping type relationship repository, used
+   *     to tell which members of an aggregate derive entities that must be re-evaluated when the
+   *     aggregate advances to a new version
+   * @param entityLifeCycleEventRepository the lifecycle event repository, used to schedule
+   *     re-derivation of an aggregate's mapping sources in dependency order on a version bump
    * @param entityManager the shared entity manager, used to re-read an aggregate under a row lock
    *     when it is recorded at commit
    * @param frozenVersionService the service that freezes superseded versions, looked up lazily
@@ -249,6 +254,8 @@ public class CoreConfig {
       EntityVersionRepository entityVersionRepository,
       EntityRelationshipRepository entityRelationshipRepository,
       MappingEntityRelationshipRepository mappingEntityRelationshipRepository,
+      MappingEntityTypeRelationshipRepository mappingEntityTypeRelationshipRepository,
+      EntityLifeCycleEventRepository entityLifeCycleEventRepository,
       jakarta.persistence.EntityManager entityManager,
       ObjectProvider<FrozenVersionService> frozenVersionService) {
     return new EntityVersionRecorder(
@@ -256,6 +263,8 @@ public class CoreConfig {
         entityVersionRepository,
         entityRelationshipRepository,
         mappingEntityRelationshipRepository,
+        mappingEntityTypeRelationshipRepository,
+        entityLifeCycleEventRepository,
         entityManager,
         frozenVersionService);
   }

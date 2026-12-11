@@ -201,7 +201,7 @@ class MetacatalogApiTests {
     Assertions.assertNull(
         versions.getFirst().getAggregate(), "an entity outside an aggregate records no aggregate");
     Assertions.assertEquals(
-        json.readTree("{\"name\":\"one\"}"),
+        json.readTree("{\"name\":\"one\",\"version\":1}"),
         json.readTree(api.getEntityVersion(id, 1).getValues()));
     Assertions.assertTrue(
         api.listAllEntityVersions().stream().anyMatch(v -> id.equals(v.getEntityId())));

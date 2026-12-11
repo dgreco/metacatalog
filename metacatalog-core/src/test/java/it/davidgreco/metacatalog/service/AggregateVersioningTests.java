@@ -127,7 +127,10 @@ class AggregateVersioningTests extends CommonServiceTestingSupport {
     var tree = versions.getFirst().getAggregate();
     assertEquals(aggregate.entity().getId(), tree.get("id").asText());
     assertEquals("AvRoot", tree.get("entityType").asText());
-    assertEquals(json("{\"name\":\"whole\"}"), tree.get("values"));
+    assertEquals(json("{\"name\":\"whole\",\"version\":1}"), tree.get("values"));
+    assertEquals(
+        json("{\"name\":\"whole\",\"version\":1}"),
+        entityService().read(aggregate.entity().getId()).getValues());
     assertEquals(List.of("first", "second"), partNames(versions.getFirst()));
     var second =
         StreamSupport.stream(tree.get("parts").spliterator(), false)
@@ -148,7 +151,7 @@ class AggregateVersioningTests extends CommonServiceTestingSupport {
     var versions = versions(aggregate);
     assertEquals(2, versions.size(), "the unchanged re-write records nothing");
     assertEquals(List.of("first-renamed", "second"), partNames(versions.getLast()));
-    assertEquals(json("{\"name\":\"edited\"}"), versions.getLast().getValues());
+    assertEquals(json("{\"name\":\"edited\",\"version\":2}"), versions.getLast().getValues());
     assertEquals(List.of("first", "second"), partNames(versions.getFirst()));
   }
 
@@ -430,7 +433,7 @@ class AggregateVersioningTests extends CommonServiceTestingSupport {
     var versions = versions(aggregate);
     assertEquals(2, versions.size());
     assertEquals(List.of("a", "b"), partNames(versions.getLast()));
-    assertEquals(json("{\"name\":\"batched-2\"}"), versions.getLast().getValues());
+    assertEquals(json("{\"name\":\"batched-2\",\"version\":2}"), versions.getLast().getValues());
   }
 
   @Test
@@ -562,10 +565,211 @@ class AggregateVersioningTests extends CommonServiceTestingSupport {
       partEdit.get();
     }
 
-    assertEquals(json("{\"name\":\"root-edit\"}"), entityService().read(rootId).getValues());
+    assertEquals(
+        json("{\"name\":\"root-edit\",\"version\":3}"), entityService().read(rootId).getValues());
     var last = versions(aggregate).getLast();
-    assertEquals(json("{\"name\":\"root-edit\"}"), last.getValues());
+    assertEquals(json("{\"name\":\"root-edit\",\"version\":3}"), last.getValues());
     assertEquals(List.of("part-edit", "second"), partNames(last));
+  }
+
+  /**
+   * Mappings on both the versionable aggregate root and a part below it may derive physical paths
+   * from the root's server-managed {@code version} property (with the part's mapping also reading
+   * through the root's derived resource). Every authored change to the aggregate — on a part alone,
+   * on the root alone, or on a {@code DEPENDS_ON} link alone — advances {@code values.version} on
+   * the root, re-derives both live resources in containment order to the new version, and freezes
+   * the superseded version with its own version's derived paths.
+   */
+  @Test
+  void rootAndPartMappingsReadingVersionableVersionRederiveInOrderOnEveryAggregateEdit() {
+    model();
+    if (!entityTypeService().exists("AvTableAsset")) {
+      traitService().create("AvTableTrait", Optional.empty(), Optional.empty());
+      traitService().link("AvTableTrait", DEPENDS_ON, "AvTableTrait");
+      entityTypeService()
+          .create(
+              "AvTableAsset",
+              List.of(BuiltInTraits.ASSET, BuiltInTraits.VERSIONABLE, "AvTableTrait"),
+              Optional.empty(),
+              """
+              { "type": "object",
+                "properties": { "name": { "type": "string" }, "note": { "type": "string" } } }""");
+      entityTypeService()
+          .create(
+              "AvTableSchema",
+              List.of(BuiltInTraits.AGGREGATE, "AvPartTrait"),
+              Optional.empty(),
+              """
+              { "type": "object", "properties": { "columns": { "type": "string" } } }""");
+      entityTypeService()
+          .create(
+              "AvFolderRes",
+              List.of(BuiltInTraits.PROVISIONABLE_RESOURCE),
+              Optional.empty(),
+              """
+              { "type": "object", "properties": { "path": { "type": "string" } } }""");
+      entityTypeService()
+          .create(
+              "AvMetastoreRes",
+              List.of(BuiltInTraits.PROVISIONABLE_RESOURCE),
+              Optional.empty(),
+              """
+              { "type": "object",
+                "properties": {
+                  "table": { "type": "string" },
+                  "location": { "type": "string" },
+                  "columns": { "type": "string" }
+                } }""");
+      var mappings = getApplicationContext().getBean(MappingService.class);
+      mappings.create(
+          "AvTableAsset",
+          "AvFolderRes",
+          """
+          { "path": "'s3://bkt/' + #source.getValue('$.name').asText() + '_v' + #source.getValue('$.version').asText()" }""",
+          List.of());
+      mappings.create(
+          "AvTableSchema",
+          "AvMetastoreRes",
+          """
+          { "table": "#tbl.getValue('$.name').asText() + '_v' + #tbl.getValue('$.version').asText()",
+            "location": "#folder.getValue('$.path').asText()",
+            "columns": "#source.getValue('$.columns').asText()" }""",
+          List.of(
+              new it.davidgreco.metacatalog.entity.MappingEntityTypeRelationship
+                  .EntityPathReference("tbl", "HAS_PART{$}"),
+              new it.davidgreco.metacatalog.entity.MappingEntityTypeRelationship
+                  .EntityPathReference("folder", "HAS_PART{$}/MAPPED_TO{$}")));
+    }
+
+    var upstream =
+        (AggregateService.Aggregate)
+            aggregateService()
+                .create(
+                    new AggregateService.Aggregate(
+                        new Entity(
+                            entityTypeService().read("AvTableAsset"),
+                            json("{\"name\":\"upstream\",\"note\":\"u\"}")),
+                        List.of()));
+    var root =
+        new Entity(
+            entityTypeService().read("AvTableAsset"),
+            json("{\"name\":\"orders\",\"note\":\"initial\"}"));
+    var schema =
+        new Entity(entityTypeService().read("AvTableSchema"), json("{\"columns\":\"id\"}"));
+    var asset =
+        (AggregateService.Aggregate)
+            aggregateService()
+                .create(
+                    new AggregateService.Aggregate(
+                        root, List.of(new AggregateService.Aggregate(schema, List.of()))));
+    var rootId = asset.entity().getId();
+    var schemaId = partId(asset, 0);
+
+    org.awaitility.Awaitility.await()
+        .atMost(org.awaitility.Durations.TEN_SECONDS)
+        .untilAsserted(
+            () -> {
+              assertEquals(
+                  1,
+                  entityService()
+                      .list("AvFolderRes", "$ ? (@.path == \"s3://bkt/orders_v1\")")
+                      .size());
+              assertEquals(
+                  1,
+                  entityService()
+                      .list(
+                          "AvMetastoreRes",
+                          "$ ? (@.table == \"orders_v1\" && @.location == \"s3://bkt/orders_v1\")")
+                      .size());
+            });
+
+    // 1. Part-only edit (columns change; root values untouched) -> v2, both live resources on _v2.
+    entityService().update(schemaId, "{\"columns\":\"id,amount\"}");
+    assertEquals(2, entityService().read(rootId).getValues().get("version").asInt());
+    org.awaitility.Awaitility.await()
+        .atMost(org.awaitility.Durations.TEN_SECONDS)
+        .untilAsserted(
+            () -> {
+              assertEquals(
+                  1,
+                  entityService()
+                      .list("AvFolderRes", "$ ? (@.path == \"s3://bkt/orders_v2\")")
+                      .size());
+              assertEquals(
+                  1,
+                  entityService()
+                      .list(
+                          "AvMetastoreRes",
+                          "$ ? (@.table == \"orders_v2\" && @.location == \"s3://bkt/orders_v2\" && @.columns == \"id,amount\")")
+                      .size());
+            });
+
+    // 2. Root-only edit (note changes; schema part untouched) -> v3, both live resources on _v3.
+    entityService().update(rootId, "{\"name\":\"orders\",\"note\":\"revised\"}");
+    assertEquals(3, entityService().read(rootId).getValues().get("version").asInt());
+    org.awaitility.Awaitility.await()
+        .atMost(org.awaitility.Durations.TEN_SECONDS)
+        .untilAsserted(
+            () -> {
+              assertEquals(
+                  1,
+                  entityService()
+                      .list("AvFolderRes", "$ ? (@.path == \"s3://bkt/orders_v3\")")
+                      .size());
+              assertEquals(
+                  1,
+                  entityService()
+                      .list(
+                          "AvMetastoreRes",
+                          "$ ? (@.table == \"orders_v3\" && @.location == \"s3://bkt/orders_v3\")")
+                      .size());
+            });
+
+    // 3. Dependency-only edit (lineage link added; neither root nor part values written) -> v4.
+    entityService().link(rootId, DEPENDS_ON, upstream.entity().getId());
+    assertEquals(4, entityService().read(rootId).getValues().get("version").asInt());
+    org.awaitility.Awaitility.await()
+        .atMost(org.awaitility.Durations.TEN_SECONDS)
+        .untilAsserted(
+            () -> {
+              assertEquals(
+                  1,
+                  entityService()
+                      .list("AvFolderRes", "$ ? (@.path == \"s3://bkt/orders_v4\")")
+                      .size());
+              assertEquals(
+                  1,
+                  entityService()
+                      .list(
+                          "AvMetastoreRes",
+                          "$ ? (@.table == \"orders_v4\" && @.location == \"s3://bkt/orders_v4\")")
+                      .size());
+            });
+
+    // Frozen copies for v1, v2 and v3 each retain their own version's derived paths.
+    var history = versions(asset);
+    assertEquals(4, history.size());
+    for (var v = 1; v <= 3; v++) {
+      var copyTree = aggregateService().read(history.get(v - 1).getFrozenRootId(), true);
+      assertEquals(v, copyTree.entity().getValues().get("version").asInt());
+      var expectedPath = "s3://bkt/orders_v" + v;
+      var folderCopy =
+          copyTree.elements().stream()
+              .map(AggregateService.AggregatePart::entity)
+              .filter(e -> e.getEntityType().getName().equals("AvFolderRes"))
+              .findFirst()
+              .orElseThrow();
+      assertEquals(expectedPath, folderCopy.getValues().get("path").asText());
+      var schemaCopy =
+          (AggregateService.Aggregate)
+              copyTree.elements().stream()
+                  .filter(p -> p.entity().getEntityType().getName().equals("AvTableSchema"))
+                  .findFirst()
+                  .orElseThrow();
+      var metastoreCopy = schemaCopy.elements().getFirst().entity();
+      assertEquals("orders_v" + v, metastoreCopy.getValues().get("table").asText());
+      assertEquals(expectedPath, metastoreCopy.getValues().get("location").asText());
+    }
   }
 
   @Test

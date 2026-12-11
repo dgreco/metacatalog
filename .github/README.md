@@ -14,8 +14,8 @@
 -->
 <!-- BADGES:START -->
 [![CI](https://github.com/dgreco/metacatalog/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/dgreco/metacatalog/actions/workflows/ci.yml)
-[![coverage](https://img.shields.io/badge/coverage-58.4%25-brightgreen)](https://dgreco.github.io/metacatalog/)
-[![tests](https://img.shields.io/badge/tests-464-brightgreen)](#coverage)
+[![coverage](https://img.shields.io/badge/coverage-58.7%25-brightgreen)](https://dgreco.github.io/metacatalog/)
+[![tests](https://img.shields.io/badge/tests-465-brightgreen)](#coverage)
 [![license](https://img.shields.io/github/license/dgreco/metacatalog?color=blue)](../LICENSE)
 [![Java](https://img.shields.io/badge/Java-25-orange)](#technology-stack)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4.1-6DB33F)](#technology-stack)
@@ -349,13 +349,13 @@ mvn verify
 ```
 
 Test totals by module (verified on this checkout; every `@SpringBootTest` needs a Docker daemon
-for the Testcontainers PostgreSQL): core 258 · ui 111 · security 23 · openapi 23 · functions 15 · sparql 11 · provisioning-tasks 5 · application 18 = **464, 0 failures**.
+for the Testcontainers PostgreSQL): core 259 · ui 111 · security 23 · openapi 23 · functions 15 · sparql 11 · provisioning-tasks 5 · application 18 = **465, 0 failures**.
 
 ### Coverage
 
 JaCoCo runs in the ordinary build: every module writes its report under `target/site/jacoco`, and
 `./scripts/coverage.sh` prints the one-line total both pipelines publish. On this checkout:
-**58.4% of instructions, 41.2% of branches, 60.4% of lines**.
+**58.7% of instructions, 41.9% of branches, 60.7% of lines**.
 
 The figure is a sum over the per-module reports rather than a JaCoCo aggregate, which needs no
 extra aggregator module. A module's figure counts only its own classes, wherever the test that ran
@@ -916,8 +916,11 @@ read-only history of the states its values have been in.
 
 ### Making a type versionable
 
-`Versionable` is a built-in marker trait with no schema, installed immutable at startup like the
-other built-ins (see [Immutable model](#immutable-model)). Add it to a type's traits:
+`Versionable` is a built-in trait installed immutable at startup like the other built-ins (see
+[Immutable model](#immutable-model)). Its schema contributes a single read-only integer property,
+`version`, which the server maintains inside the entity's `values` so mapping expressions (and
+JSONPath queries) can read it directly alongside authored fields. Add `Versionable` to a type's
+traits:
 
 ```bash
 curl -X POST http://localhost:8080/metacatalog/v1/entity-type \
@@ -942,7 +945,10 @@ of the same change.
 This section covers an entity outside the aggregate model. An aggregate root is versioned as a whole,
 once per transaction (see [Versionable aggregates](#versionable-aggregates)).
 
-- **On create**, a versionable entity gets version 1.
+- **On create**, a versionable entity gets version 1, stamped both on `entity.version` and as the
+  read-only integer `values.version` (any client-supplied `version` is ignored on create and
+  preserved by the server on update, and omitting it in `PUT /aggregate/{id}/yaml` is not treated
+  as a change).
 - **On every change to its values**, the new state is recorded as the next version. Every write path
   versions in the same way: `PUT /entity/{id}`, internal writes, and the regeneration of a mapped
   entity when its source changes — except writes limited to capability run results
@@ -1047,6 +1053,13 @@ When the versionable type is an **aggregate root** (it carries `Aggregate` but n
   The entities derived from the parts are generated a moment later, so they first appear in v2,
   whenever that is taken. Likewise, a change to a part is recorded with its derived entities as
   they were, and their re-derivation shows up in the version after that.
+- **Re-deriving mapped entities on a new version.** When a `Versionable` aggregate advances to a
+  new version (`> 1`), every mapping-source member of the aggregate (the root and its parts) is
+  queued for `SOURCE_UPDATED` in dependency and containment order, even if only another member or a
+  link changed. Mappings that read `values.version` (for example `#source.getValue('$.version')` or
+  `#table.getValue('$.version')` to derive versioned paths or table names) therefore update their
+  live targets in order to match the new version, while the superseded version's frozen copy keeps
+  its own version number and derived targets untouched.
 - **No-op changes.** A change that leaves the aggregate as last recorded records nothing.
 - **Concurrent writers.** The root is locked and re-read when the version is taken. Concurrent
   changes to the same aggregate therefore get consecutive numbers, and recording one writer's part
@@ -2010,7 +2023,7 @@ The built-in traits are installed this way, by `BuiltInModelContributor` (ordere
 modules can build on them): `Aggregate`, `AggregateElement`, the provisioning pair `Provisionable` /
 `ProvisionableResource`, the authorization pair `Authorizable` / `AuthorizableResource`, `Asset`,
 which inherits the first of the two root traits and mixes in the second (see [Assets](#assets)),
-the `Versionable` marker (see [Entity versioning](#entity-versioning)) and the
+the `Versionable` trait (see [Entity versioning](#entity-versioning)) and the
 `Aggregate HAS_PART AggregateElement` composition. A database created by an earlier release gains
 `Asset` on its first start with this one, like any declaration that is missing. They are deliberately **not** seeded by
 the Flyway baseline, which keeps one source of truth expressed against the services rather than the
