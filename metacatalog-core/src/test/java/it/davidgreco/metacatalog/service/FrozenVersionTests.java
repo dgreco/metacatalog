@@ -191,7 +191,7 @@ class FrozenVersionTests extends CommonServiceTestingSupport {
     var copyRoot = entityService().read(copyRootId);
     assertEquals(rootId(live), copyRoot.getFrozenVersionOf());
     assertEquals(1, copyRoot.getFrozenVersion());
-    assertEquals(json("{\"name\":\"frozen\"}"), copyRoot.getValues());
+    assertEquals(json("{\"name\":\"frozen\",\"version\":1}"), copyRoot.getValues());
 
     // The copy is a whole aggregate of its own: v1's parts, their link, and a resource re-derived
     // inside the copy (its label comes from the copy's root through the copy's HAS_PART link).
@@ -405,6 +405,7 @@ class FrozenVersionTests extends CommonServiceTestingSupport {
         List.<org.junit.jupiter.api.function.Executable>of(
             () -> entityService().update(copyRootId, "{\"name\":\"changed\"}"),
             () -> entityService().updateValues(copyRootId, "{\"name\":\"changed\"}"),
+            () -> entityService().updateValues(copyRootId, "{\"name\":\"locked\",\"version\":2}"),
             () -> entityService().link(copyPart, DEPENDS_ON, otherCopyPart),
             () -> entityService().unlink(otherCopyPart, DEPENDS_ON, copyPart),
             () -> entityService().delete(copyPart),

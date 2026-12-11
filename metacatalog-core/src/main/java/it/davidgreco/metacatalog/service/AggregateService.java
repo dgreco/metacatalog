@@ -620,6 +620,11 @@ public class AggregateService {
         if (current == null) merged.remove(field);
         else merged.set(field, current);
       }
+      if (EntityVersionRecorder.admitsVersionField(existing.getEntityTypeVersion())) {
+        var currentVersion = existing.getValues().get(BuiltInTraits.VERSION_FIELD);
+        if (currentVersion == null) merged.remove(BuiltInTraits.VERSION_FIELD);
+        else merged.set(BuiltInTraits.VERSION_FIELD, currentVersion);
+      }
       if (!merged.equals(existing.getValues()))
         entityService.update(existing.getId(), merged.toString());
     }

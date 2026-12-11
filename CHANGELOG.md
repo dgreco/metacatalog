@@ -11,6 +11,20 @@ renames that section to the new version.
 
 ## [Unreleased]
 
+### Added
+
+- **Server-managed `version` property on `Versionable` entities.** The built-in `Versionable` trait
+  now contributes a read-only integer `version` property to `values`, stamped by the server on
+  create (`1`) and on every recorded version bump. Client-supplied values are ignored on create and
+  preserved on update (including `PUT /aggregate/{id}/yaml`), and mapping expressions can read
+  `values.version` directly to derive versioned targets without modelling a duplicate `version`
+  field.
+- **Ordered re-derivation of `Versionable` aggregates on version bumps.** Whenever a `Versionable`
+  aggregate advances to a new version (`> 1`), every mapping-source member of the aggregate is
+  queued for `SOURCE_UPDATED` in dependency and containment order (and `MappingUpdaterService`
+  drains pending events in ascending id order), so mappings referencing the root's `values.version`
+  re-derive in order to match the new version even when only a part or link changed.
+
 ## [2.1.2] - 2026-12-11
 
 A patch release fixing spurious version bumps during lifecycle runs, with no change to the REST

@@ -44,7 +44,29 @@ public final class BuiltInTraits {
 
   /**
    * The versionable trait: every instance of a type carrying it, directly or through inheritance,
-   * keeps a snapshot of each state its values have been in.
+   * keeps a snapshot of each state its values have been in and carries its current version number
+   * in {@link #VERSION_FIELD}.
    */
   public static final String VERSIONABLE = "Versionable";
+
+  /**
+   * The read-only entity value field in which {@code EntityVersionRecorder} stamps the entity's
+   * version number (and which a frozen copy inherits from the snapshot it reproduces), so mapping
+   * expressions and queries can read an entity's version alongside its authored values.
+   */
+  public static final String VERSION_FIELD = "version";
+
+  /** The schema {@link #VERSIONABLE} contributes: a server-managed {@link #VERSION_FIELD}. */
+  public static final String VERSIONABLE_SCHEMA =
+      """
+      {
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "integer",
+            "readOnly": true
+          }
+        }
+      }
+      """;
 }

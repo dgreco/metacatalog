@@ -2716,8 +2716,10 @@ components:
           description: >
             The entity's current version number, present only once the entity has been versioned
             because its type carries the built-in Versionable trait. Starts at 1 and is bumped on
-            every authored change to the values (capability run results excluded); see
-            GET /entity/{id}/versions for the history.
+            every authored change to the values (capability run results excluded), and is also
+            maintained by the server as a read-only integer `version` property inside `values` so
+            mapping expressions can derive versioned targets from it; see GET /entity/{id}/versions
+            for the history.
         frozenVersionOf:
           type: string
           readOnly: true

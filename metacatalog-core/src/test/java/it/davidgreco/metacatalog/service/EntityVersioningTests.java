@@ -74,6 +74,7 @@ class EntityVersioningTests extends CommonServiceTestingSupport {
 
     var entity = entityService().create("VerDoc", "{\"name\":\"one\"}");
     assertEquals(1, entity.getVersion());
+    assertEquals(json("{\"name\":\"one\",\"version\":1}"), entity.getValues());
 
     entityService().update(entity.getId(), "{\"name\":\"two\"}");
     entityService().update(entity.getId(), "{\"name\":\"three\"}");
@@ -83,7 +84,11 @@ class EntityVersioningTests extends CommonServiceTestingSupport {
     assertEquals(List.of("one", "two", "three"), names(versions));
     assertEquals(3, entityService().read(entity.getId()).getVersion());
     assertEquals(
-        json("{\"name\":\"one\"}"), entityService().readVersion(entity.getId(), 1).getValues());
+        json("{\"name\":\"three\",\"version\":3}"),
+        entityService().read(entity.getId()).getValues());
+    assertEquals(
+        json("{\"name\":\"one\",\"version\":1}"),
+        entityService().readVersion(entity.getId(), 1).getValues());
 
     // The chain links each snapshot to its predecessor, and each is stamped with the type version
     // it was validated against.
@@ -124,12 +129,14 @@ class EntityVersioningTests extends CommonServiceTestingSupport {
         .create("VerNoop", List.of(BuiltInTraits.VERSIONABLE), Optional.empty(), NAME_SCHEMA);
 
     var entity = entityService().create("VerNoop", "{\"name\":\"same\"}");
-    // Formatting differs, the document does not.
+    // Formatting differs, the document does not; a client-supplied `version` is ignored too.
     entityService().update(entity.getId(), "{ \"name\" : \"same\" }");
+    entityService().update(entity.getId(), "{\"name\":\"same\",\"version\":99}");
     entityService().updateValues(entity.getId(), "{\"name\":\"same\"}");
 
     assertEquals(List.of(1), numbers(entityService().listVersions(entity.getId())));
     assertEquals(1, entityService().read(entity.getId()).getVersion());
+    assertEquals(1, entityService().read(entity.getId()).getValues().get("version").asInt());
   }
 
   @Test

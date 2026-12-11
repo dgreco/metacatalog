@@ -64,8 +64,8 @@ public class BuiltInModelContributor implements ImmutableModelContributor {
         null,
         BuiltInTraits.PROVISIONABLE,
         List.of(BuiltInTraits.AUTHORIZABLE));
-    // A marker with no schema of its own: the entity services check for it by name to decide
-    // whether an update snapshots the entity, so it is frozen like the rest.
-    registry.trait(BuiltInTraits.VERSIONABLE);
+    // Contributes the server-managed readOnly `version` integer property and marks types whose
+    // instances keep a snapshot of each authored state.
+    registry.trait(BuiltInTraits.VERSIONABLE, BuiltInTraits.VERSIONABLE_SCHEMA);
   }
 }

@@ -13,27 +13,35 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import it.davidgreco.metacatalog.entity.BuiltInCapability;
 import it.davidgreco.metacatalog.entity.BuiltInTraits;
 import it.davidgreco.metacatalog.entity.Entity;
+import it.davidgreco.metacatalog.entity.EntityLifeCycleEvent;
 import it.davidgreco.metacatalog.entity.EntityRelationship;
 import it.davidgreco.metacatalog.entity.EntityTypeVersion;
 import it.davidgreco.metacatalog.entity.EntityVersion;
 import it.davidgreco.metacatalog.entity.MappingEntityRelationship;
 import it.davidgreco.metacatalog.entity.RelationType;
+import it.davidgreco.metacatalog.repository.EntityLifeCycleEventRepository;
 import it.davidgreco.metacatalog.repository.EntityRelationshipRepository;
 import it.davidgreco.metacatalog.repository.EntityRepository;
 import it.davidgreco.metacatalog.repository.EntityVersionRepository;
 import it.davidgreco.metacatalog.repository.MappingEntityRelationshipRepository;
+import it.davidgreco.metacatalog.repository.MappingEntityTypeRelationshipRepository;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.LockModeType;
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.jgrapht.graph.DefaultDirectedGraph;
+import org.jgrapht.graph.DefaultEdge;
+import org.jgrapht.traverse.TopologicalOrderIterator;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -102,6 +110,10 @@ public class EntityVersionRecorder {
 
   private final MappingEntityRelationshipRepository mappingEntityRelationshipRepository;
 
+  private final MappingEntityTypeRelationshipRepository mappingEntityTypeRelationshipRepository;
+
+  private final EntityLifeCycleEventRepository entityLifeCycleEventRepository;
+
   private final EntityManager entityManager;
 
   /**
@@ -120,11 +132,14 @@ public class EntityVersionRecorder {
   public void recordCreated(Entity entity) {
     if (entity.isFrozen()) return;
     if (isAggregateRoot(entity)) {
-      if (isVersionable(entity)) recordAtCommit(entity.getId());
+      if (isVersionable(entity)) {
+        stampVersionOnEntity(entity, 1);
+        recordAtCommit(entity.getId());
+      }
       return;
     }
     if (!isVersionable(entity)) return;
-    append(entity, null, 0, entity.getValues(), entity.getEntityTypeVersion(), null);
+    append(entity, null, 0, entity.getValues(), entity.getEntityTypeVersion(), null, true);
     log.info("Recorded version 1 of entity with id {}", entity.getId());
   }
 
@@ -148,7 +163,10 @@ public class EntityVersionRecorder {
     // Run results (provisioning/authorization statuses, results and effective grants) are
     // operational outcomes rather than authored edits, so a write limited to them — or leaving
     // everything else unchanged — records no version of the entity or its aggregate.
-    if (sameState(previousValues, previousPin, entity)) return;
+    if (sameState(previousValues, previousPin, entity)) {
+      restoreVersionOnEntity(entity);
+      return;
+    }
     aggregateChanged(entity);
     recordOwnVersion(entity, previousValues, previousPin);
   }
@@ -183,18 +201,23 @@ public class EntityVersionRecorder {
     var latest = entityVersionRepository.findFirstByEntityIdOrderByVersionDesc(entity.getId());
     if (latest.isPresent()) {
       var last = latest.get();
-      if (sameState(last.getValues(), last.getEntityTypeVersion(), entity)) return;
+      if (sameState(last.getValues(), last.getEntityTypeVersion(), entity)) {
+        restoreVersionOnEntity(entity);
+        return;
+      }
       append(
           entity,
           last.getId(),
           last.getVersion(),
           entity.getValues(),
           entity.getEntityTypeVersion(),
-          null);
+          null,
+          true);
     } else {
       if (sameState(previousValues, previousPin, entity)) return;
-      var before = append(entity, null, 0, previousValues, previousPin, null);
-      append(entity, before.getId(), 1, entity.getValues(), entity.getEntityTypeVersion(), null);
+      var before = append(entity, null, 0, previousValues, previousPin, null, false);
+      append(
+          entity, before.getId(), 1, entity.getValues(), entity.getEntityTypeVersion(), null, true);
     }
     log.info("Recorded version {} of entity with id {}", entity.getVersion(), entity.getId());
   }
@@ -311,16 +334,27 @@ public class EntityVersionRecorder {
     if (root.isFrozen() || !isAggregateRoot(root) || !isVersionable(root)) return false;
     var tree = treeOf(root, new HashSet<>(), true);
     var latest = entityVersionRepository.findFirstByEntityIdOrderByVersionDesc(rootId);
+    var rootPin = root.getEntityTypeVersion();
     if (latest.isPresent()
         && latest.get().getAggregate() != null
-        && withoutRunFieldsInTree(latest.get().getAggregate()).equals(BY_VALUE, tree)) return false;
+        && withoutNonAuthoredInTree(latest.get().getAggregate(), rootPin, true)
+            .equals(BY_VALUE, withoutNonAuthoredInTree(tree, rootPin, true))) return false;
+    var nextVersion = latest.map(EntityVersion::getVersion).orElse(0) + 1;
+    if (admitsVersionField(rootPin) && tree.get("values") instanceof ObjectNode rootTreeValues) {
+      rootTreeValues.put(BuiltInTraits.VERSION_FIELD, nextVersion);
+    }
     append(
         root,
         latest.map(EntityVersion::getId).orElse(null),
-        latest.map(EntityVersion::getVersion).orElse(0),
+        nextVersion - 1,
         root.getValues(),
-        root.getEntityTypeVersion(),
-        tree);
+        rootPin,
+        tree,
+        true);
+    if (latest.isPresent()) {
+      enqueueAggregateSourceUpdates(root);
+    }
+    entityManager.flush();
     log.info("Recorded version {} of aggregate with root id {}", root.getVersion(), rootId);
     return latest.isPresent();
   }
@@ -386,9 +420,44 @@ public class EntityVersionRecorder {
         && !traits.contains(BuiltInTraits.AGGREGATE_ELEMENT);
   }
 
+  /**
+   * Whether the given pinned type version declares {@link BuiltInTraits#VERSIONABLE}'s read-only
+   * integer {@link BuiltInTraits#VERSION_FIELD} property (as opposed to an entity pinned before its
+   * type became versionable, or a type whose own schema overrides {@code version} as an authored
+   * field).
+   */
+  static boolean admitsVersionField(EntityTypeVersion pin) {
+    if (pin == null || pin.getDerivedSchema() == null) return false;
+    var property = pin.getDerivedSchema().path("properties").path(BuiltInTraits.VERSION_FIELD);
+    return property.path("readOnly").asBoolean(false)
+        && "integer".equals(property.path("type").asText());
+  }
+
+  private static JsonNode withVersion(JsonNode values, EntityTypeVersion pin, int version) {
+    if (!(values instanceof ObjectNode object) || !admitsVersionField(pin)) return values;
+    var copy = object.deepCopy();
+    copy.put(BuiltInTraits.VERSION_FIELD, version);
+    return copy;
+  }
+
+  private void stampVersionOnEntity(Entity entity, int version) {
+    var stamped = withVersion(entity.getValues(), entity.getEntityTypeVersion(), version);
+    if (!stamped.equals(entity.getValues())) {
+      entity.setValues(stamped);
+      entityRepository.save(entity);
+    }
+  }
+
+  private void restoreVersionOnEntity(Entity entity) {
+    if (entity.getVersion() != null) stampVersionOnEntity(entity, entity.getVersion());
+  }
+
   private static boolean sameState(JsonNode values, EntityTypeVersion pin, Entity entity) {
     return pin.getId().equals(entity.getEntityTypeVersion().getId())
-        && withoutRunFields(values).equals(BY_VALUE, withoutRunFields(entity.getValues()));
+        && withoutNonAuthoredFields(values, pin)
+            .equals(
+                BY_VALUE,
+                withoutNonAuthoredFields(entity.getValues(), entity.getEntityTypeVersion()));
   }
 
   private static JsonNode withoutRunFields(JsonNode values) {
@@ -398,18 +467,94 @@ public class EntityVersionRecorder {
     return copy;
   }
 
+  private static JsonNode withoutNonAuthoredFields(JsonNode values, EntityTypeVersion pin) {
+    if (!(values instanceof ObjectNode object)) return values == null ? null : values.deepCopy();
+    var copy = object.deepCopy();
+    copy.remove(RUN_FIELDS);
+    if (admitsVersionField(pin)) copy.remove(BuiltInTraits.VERSION_FIELD);
+    return copy;
+  }
+
   /**
-   * Strips run fields from a recorded aggregate tree before comparing, so snapshots recorded by an
-   * earlier release that still included them compare equal to the current run-field-free tree.
+   * Strips server-managed fields from a recorded aggregate tree before comparing: capability run
+   * fields at every depth (so legacy snapshots that included them still compare equal), plus the
+   * root's read-only {@code version} field when its pinned schema carries {@code Versionable}'s
+   * declaration.
    */
-  private static JsonNode withoutRunFieldsInTree(JsonNode node) {
+  private static JsonNode withoutNonAuthoredInTree(
+      JsonNode node, EntityTypeVersion rootPin, boolean isRoot) {
     if (!(node instanceof ObjectNode object)) return node;
     var copy = object.deepCopy();
-    if (copy.get("values") instanceof ObjectNode values) values.remove(RUN_FIELDS);
+    if (copy.get("values") instanceof ObjectNode values) {
+      values.remove(RUN_FIELDS);
+      if (isRoot && admitsVersionField(rootPin)) values.remove(BuiltInTraits.VERSION_FIELD);
+    }
     for (var children : List.of("parts", "mapped"))
       if (copy.get(children) instanceof ArrayNode array)
-        for (var i = 0; i < array.size(); i++) array.set(i, withoutRunFieldsInTree(array.get(i)));
+        for (var i = 0; i < array.size(); i++)
+          array.set(i, withoutNonAuthoredInTree(array.get(i), rootPin, false));
     return copy;
+  }
+
+  /**
+   * Schedules re-derivation for every mapping source in {@code root}'s aggregate, in dependency and
+   * top-down containment order, once {@code root} has advanced to a new version.
+   *
+   * <p>Mappings on the root or on any part below it may read the root's {@code version} (directly
+   * or through {@code HAS_PART{$}}), and {@link EntityServiceImpl#update} only emits an event for
+   * the entity actually written — never for the root when only a part or a {@code DEPENDS_ON} link
+   * changed, and never for a child part when the root itself is a mapping source. Replacing any
+   * pending {@code SOURCE_UPDATED} events queued earlier in the transaction with this ordered batch
+   * guarantees a container's derived resource updates to the new version before a child part's
+   * mapping reads through it.
+   */
+  private void enqueueAggregateSourceUpdates(Entity root) {
+    var members = new LinkedHashMap<String, Entity>();
+    var pending = new ArrayDeque<>(List.of(root));
+    while (!pending.isEmpty()) {
+      var current = pending.poll();
+      if (members.putIfAbsent(current.getId(), current) != null) continue;
+      for (var part : targetsOf(current, HAS_PART)) pending.add(part);
+    }
+    var position = new HashMap<String, Integer>();
+    members.keySet().forEach(id -> position.put(id, position.size()));
+    var dependencies = new DefaultDirectedGraph<String, DefaultEdge>(DefaultEdge.class);
+    members.keySet().forEach(dependencies::addVertex);
+    for (var member : members.values())
+      for (var target : targetsOf(member, DEPENDS_ON))
+        if (members.containsKey(target.getId()))
+          dependencies.addEdge(target.getId(), member.getId());
+    var ordered = new ArrayList<String>();
+    try {
+      new TopologicalOrderIterator<>(dependencies, Comparator.comparing(position::get))
+          .forEachRemaining(ordered::add);
+    } catch (IllegalArgumentException cycle) {
+      ordered.addAll(members.keySet());
+    }
+    var sources =
+        ordered.stream()
+            .map(members::get)
+            .filter(
+                member ->
+                    ServiceUtils.isMappingSourceEntityType(
+                        mappingEntityTypeRelationshipRepository, member.getEntityType()))
+            .toList();
+    if (sources.isEmpty()) return;
+    var sourceIds = sources.stream().map(Entity::getId).toList();
+    var alreadyQueued =
+        entityLifeCycleEventRepository.findByEntityIdInAndEventTypeAndEventStatus(
+            sourceIds,
+            EntityLifeCycleEvent.ENTITY_SOURCE_UPDATED,
+            EntityLifeCycleEvent.STATUS_PENDING);
+    if (!alreadyQueued.isEmpty()) entityLifeCycleEventRepository.deleteAll(alreadyQueued);
+    for (var source : sources) {
+      entityLifeCycleEventRepository.save(
+          new EntityLifeCycleEvent(
+              source.getId(),
+              source.getEntityType().getName(),
+              EntityLifeCycleEvent.ENTITY_SOURCE_UPDATED,
+              EntityLifeCycleEvent.STATUS_PENDING));
+    }
   }
 
   private EntityVersion append(
@@ -418,19 +563,26 @@ public class EntityVersionRecorder {
       int previousNumber,
       JsonNode values,
       EntityTypeVersion pin,
-      JsonNode aggregate) {
+      JsonNode aggregate,
+      boolean updateEntity) {
+    var nextVersion = previousNumber + 1;
+    var stampedValues = withVersion(values, pin, nextVersion);
     var snapshot = new EntityVersion();
     snapshot.setEntity(entity);
-    snapshot.setVersion(previousNumber + 1);
+    snapshot.setVersion(nextVersion);
     // A copy without run results, because JsonNode is mutable and a snapshot records authored state
-    // rather than operational run outcomes.
-    snapshot.setValues(withoutRunFields(values));
+    // (plus the server-managed `version`) rather than operational run outcomes.
+    snapshot.setValues(withoutRunFields(stampedValues));
     snapshot.setEntityTypeVersion(pin);
     snapshot.setPreviousVersionId(previousId);
     snapshot.setCreatedAt(Instant.now());
     snapshot.setAggregate(aggregate);
     entityVersionRepository.save(snapshot);
-    entity.setVersion(snapshot.getVersion());
+    entity.setVersion(nextVersion);
+    if (updateEntity && !stampedValues.equals(entity.getValues())) {
+      entity.setValues(stampedValues);
+      entityRepository.save(entity);
+    }
     return snapshot;
   }
 }
