@@ -14,8 +14,8 @@
 -->
 <!-- BADGES:START -->
 [![CI](https://github.com/dgreco/metacatalog/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/dgreco/metacatalog/actions/workflows/ci.yml)
-[![coverage](https://img.shields.io/badge/coverage-58.3%25-brightgreen)](https://dgreco.github.io/metacatalog/)
-[![tests](https://img.shields.io/badge/tests-462-brightgreen)](#coverage)
+[![coverage](https://img.shields.io/badge/coverage-58.4%25-brightgreen)](https://dgreco.github.io/metacatalog/)
+[![tests](https://img.shields.io/badge/tests-464-brightgreen)](#coverage)
 [![license](https://img.shields.io/github/license/dgreco/metacatalog?color=blue)](../LICENSE)
 [![Java](https://img.shields.io/badge/Java-25-orange)](#technology-stack)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4.1-6DB33F)](#technology-stack)
@@ -186,8 +186,9 @@ That is most of how versioning works:
   and `op2`, their dependency and what they were mapped to; v2 the same with `op3`.
 - **One change is one version.** The loader adds `op3` — a new entity, its place in `dp1`, its
   dependency on `op1` — with one `PUT /aggregate/{id}/yaml`, and the history gains exactly v2.
-- **A run is a change too.** Provisioning or authorizing writes statuses back, and each write is
-  a version: if you ran the commands above, the list is longer than two.
+- **A run is not a change.** Provisioning, unprovisioning, authorizing and rejecting write
+  operational statuses back, not edits to the asset: its version stays at v2 however many times
+  you run them.
 - **A past version is still there to be used.** Recording v2 froze v1 into a copy of its own —
   `dp1` as it was, with two output ports, belonging to the `sales` domain as it did — and a copy
   can be read and run like any aggregate, by the id the version gives:
@@ -348,13 +349,13 @@ mvn verify
 ```
 
 Test totals by module (verified on this checkout; every `@SpringBootTest` needs a Docker daemon
-for the Testcontainers PostgreSQL): core 257 · ui 111 · security 23 · openapi 23 · functions 14 · sparql 11 · provisioning-tasks 5 · application 18 = **462, 0 failures**.
+for the Testcontainers PostgreSQL): core 258 · ui 111 · security 23 · openapi 23 · functions 15 · sparql 11 · provisioning-tasks 5 · application 18 = **464, 0 failures**.
 
 ### Coverage
 
 JaCoCo runs in the ordinary build: every module writes its report under `target/site/jacoco`, and
 `./scripts/coverage.sh` prints the one-line total both pipelines publish. On this checkout:
-**58.3% of instructions, 41.1% of branches, 60.3% of lines**.
+**58.4% of instructions, 41.2% of branches, 60.4% of lines**.
 
 The figure is a sum over the per-module reports rather than a JaCoCo aggregate, which needs no
 extra aggregator module. A module's figure counts only its own classes, wherever the test that ran
@@ -943,15 +944,17 @@ once per transaction (see [Versionable aggregates](#versionable-aggregates)).
 
 - **On create**, a versionable entity gets version 1.
 - **On every change to its values**, the new state is recorded as the next version. Every write path
-  versions in the same way: `PUT /entity/{id}`, the internal writes the system makes (provisioning and
-  authorization status write-backs), and the regeneration of a mapped entity when its source
-  changes.
+  versions in the same way: `PUT /entity/{id}`, internal writes, and the regeneration of a mapped
+  entity when its source changes — except writes limited to capability run results
+  (`provisioningStatus`, `provisioningResult`, `authorizationStatus`, `authorizationResult`,
+  `effectiveGrants`), which record operational outcomes rather than authored edits and are omitted
+  from snapshots.
 - **A write that changes nothing records nothing.** Values are compared by value, so re-sending
   `1.0` where `1` is stored is not a change. For a mapped entity, being re-pinned to a different type
   version is a change even if the values are equal.
 - **Every version has a snapshot, the current one included**, so the latest version always equals
-  the live entity. Each snapshot holds the values, the type version they were validated against, a
-  link to the previous version and the time it was recorded.
+  the live entity apart from any capability run results. Each snapshot holds the values, the type
+  version they were validated against, a link to the previous version and the time it was recorded.
 - **The live type decides.** A type that gains `Versionable` through a new version starts
   versioning its existing instances: on the first update, the state before the update is recorded as
   version 1 and the update as version 2. A type that loses it stops recording; the history already
@@ -1024,13 +1027,17 @@ When the versionable type is an **aggregate root** (it carries `Aggregate` but n
   entities derived from any of them by mappings (the provisioned resources) are recorded too, under
   their source's `mapped`, kept apart from the authored `parts`. The shape is `RecordedAggregate`:
   `GET /aggregate/{id}`'s shape plus `mapped`.
-- **When a version is recorded.** A version is recorded whenever anything in the aggregate changes:
-  - the root's values or any part's values change;
+- **When a version is recorded.** A version is recorded whenever anything authored in the aggregate
+  changes:
+  - the root's values or any part's values change (including an asset's access policy —
+    `principals`, `permissions`, `grants`);
   - a `HAS_PART` or `DEPENDS_ON` link inside it is added or removed;
-  - a derived entity has its own values written, such as a resource's provisioning or
-    authorization status.
+  - a derived entity has a non-run value written.
 
-  The mapping updater deriving or re-deriving an entity is **not** a version. It only follows from
+  Lifecycle runs — provisioning, unprovisioning, authorizing and rejecting — are **not** versions:
+  their status, result and `effectiveGrants` write-backs leave the version unchanged and are
+  omitted from recorded snapshots. The mapping updater deriving or re-deriving an entity is **not**
+  a version either. It only follows from
   a change that was already recorded, and counting it would add a version per derived entity after
   every change. The derived entity is still part of the aggregate, and the next version taken for
   any other reason records it as it then is.
@@ -1084,8 +1091,8 @@ can still run on, and that nothing else can change.
   entity of the copy carries `frozenVersionOf` (the live root's id) and `frozenVersion` (the version
   number).
 - **No run results.** Every status, result and grants field (`provisioningStatus`,
-  `authorizationResult`, `effectiveGrants`, …) is left behind, so a copy's statuses only ever
-  record runs made on the copy. The history JSON still shows what the live aggregate had.
+  `authorizationResult`, `effectiveGrants`, …) is left out of snapshots and copies alike, so a
+  copy's statuses only ever record runs made on the copy.
 - **Its own links.** `HAS_PART` and `DEPENDS_ON` are replicated inside the copy, so a copy never
   links to a live entity.
 - **A stand-in for what it depended on outside.** A dependency on an entity outside the aggregate
@@ -1107,9 +1114,9 @@ derived is logged and never fails the change that superseded it. Each freeze als
 past version still without a copy. **The current version never has one**: it is the live
 aggregate itself.
 
-**Versions that differ only in run results share one copy.** Since run results are not copied,
-their copies would be identical. A provisioning run records versions as statuses change, but makes
-no new copy; a copy is made only when a version changes the parts, their values or their links.
+**Legacy status-only versions share one copy.** Snapshots recorded by an earlier release that
+differed only in run results share one copy when frozen; a copy is made only when a version changes
+the parts, their values or their links.
 
 **Finding a copy.**
 - **API:** `EntityVersion.frozenRootId` is the copy's root, absent on the current version.
@@ -1161,7 +1168,7 @@ version first.
   version, or all of them, first.
 - **Unlinking slows down:** the check that a link is not a mapping path re-resolves every mapping
   instance, copies included.
-- **Every version is followed by a freeze,** a status write included, and each freeze reads every
+- **Every version is followed by a freeze,** and each freeze reads every
   recorded version of the root to find the ones still without a copy. That is cheap at the demo's
   scale and grows with the length of the history; deleting old versions keeps it short.
 
@@ -1174,13 +1181,13 @@ and Athena table derived from them.
 - **Loading:** `dp1` starts at v1 with its two ports. The S3 folder and Athena table are derived a
   moment later without adding versions, and appear from the next version on.
 - **Editing:** editing `dp1` or one of its output ports in the UI adds one version.
-- **Lifecycle runs:** each provision, unprovision, authorize or reject run adds three versions. Each
-  of the two resources records its own status, then the run's outcome is written onto the root.
+- **Lifecycle runs:** provisioning, unprovisioning, authorizing or rejecting `dp1` updates the
+  statuses on the resources and the root without increasing `dp1`'s version.
 - **Graph:** tick *Show entities* to see the chain grow behind `dp1`, each past version with its
   own copy of the data product.
 - **Past versions:** after an edit, the version before it has a frozen copy. On `dp1`'s history
-  page, **Provision** on that version runs the demo's tasks on the copy; a lifecycle run on the
-  live `dp1` adds versions but no new copy.
+  page, **Provision** on that version runs the demo's tasks on the copy without changing the live
+  `dp1` or its version history.
 
 ### Interaction with type versions
 

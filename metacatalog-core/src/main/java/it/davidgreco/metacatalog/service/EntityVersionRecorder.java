@@ -7,8 +7,10 @@ import static it.davidgreco.metacatalog.entity.RelationType.IS_PART_OF;
 import static it.davidgreco.metacatalog.entity.RelationType.MAPPED_TO;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import it.davidgreco.metacatalog.entity.BuiltInCapability;
 import it.davidgreco.metacatalog.entity.BuiltInTraits;
 import it.davidgreco.metacatalog.entity.Entity;
 import it.davidgreco.metacatalog.entity.EntityRelationship;
@@ -52,8 +54,12 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
  *   <li>The live type decides, not the type version the entity is pinned to. A type that gains the
  *       trait starts versioning its existing instances, and one that loses it stops.
  *   <li>Every version has a snapshot, the current one included, so the latest snapshot always
- *       equals the live entity.
- *   <li>A change that leaves the recorded state as it was records nothing.
+ *       equals the live entity apart from any capability run results ({@link
+ *       BuiltInCapability#runFields()}).
+ *   <li>A change that leaves the recorded state as it was — including any write limited to {@link
+ *       BuiltInCapability#runFields()}, such as provisioning, unprovisioning, authorizing or
+ *       rejecting an aggregate — records nothing, and run fields are omitted from recorded
+ *       snapshots.
  *   <li>An entity outside the aggregate model is versioned on each write. The first versioned write
  *       to one with no history yet, because its type gained the trait after it was created, first
  *       records the state before the write.
@@ -63,8 +69,8 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
  *       many operations, and a version per operation would record each half-built state in between.
  *       Its parts are never versionable themselves ({@link
  *       ServiceUtils#checkVersionableOnlyOnAggregateRoots}): their changes are versions of the
- *       root, and so are writes to their derived entities — a resource's status, say — except the
- *       mapping updater's own deriving and re-deriving ({@link #recordDerived}).
+ *       root, and so are non-run writes to their derived entities, except the mapping updater's own
+ *       deriving and re-deriving ({@link #recordDerived}).
  *   <li>Once a version of an aggregate root is committed, the versions it superseded are frozen
  *       into runnable copies by {@link FrozenVersionService}. Nothing about a frozen copy is ever
  *       recorded: the run results it accepts are not versions of anything.
@@ -73,6 +79,8 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 @Slf4j
 @RequiredArgsConstructor
 public class EntityVersionRecorder {
+
+  private static final Set<String> RUN_FIELDS = BuiltInCapability.runFields();
 
   /**
    * Compares JSON leaves by value, so that {@code 1.0} (a floating-point node) equals {@code 1} (an
@@ -137,6 +145,10 @@ public class EntityVersionRecorder {
   public void recordUpdated(Entity entity, JsonNode previousValues, EntityTypeVersion previousPin) {
     // A frozen copy is a past version: the run results it accepts are not a new one.
     if (entity.isFrozen()) return;
+    // Run results (provisioning/authorization statuses, results and effective grants) are
+    // operational outcomes rather than authored edits, so a write limited to them — or leaving
+    // everything else unchanged — records no version of the entity or its aggregate.
+    if (sameState(previousValues, previousPin, entity)) return;
     aggregateChanged(entity);
     recordOwnVersion(entity, previousValues, previousPin);
   }
@@ -301,7 +313,7 @@ public class EntityVersionRecorder {
     var latest = entityVersionRepository.findFirstByEntityIdOrderByVersionDesc(rootId);
     if (latest.isPresent()
         && latest.get().getAggregate() != null
-        && latest.get().getAggregate().equals(BY_VALUE, tree)) return false;
+        && withoutRunFieldsInTree(latest.get().getAggregate()).equals(BY_VALUE, tree)) return false;
     append(
         root,
         latest.map(EntityVersion::getId).orElse(null),
@@ -329,7 +341,7 @@ public class EntityVersionRecorder {
     node.put("id", member.getId());
     node.put("entityType", member.getEntityType().getName());
     node.put("entityTypeVersionId", member.getEntityTypeVersion().getId());
-    node.set("values", member.getValues().deepCopy());
+    node.set("values", withoutRunFields(member.getValues()));
     var dependencies = node.arrayNode();
     targetsOf(member, DEPENDS_ON).forEach(target -> dependencies.add(target.getId()));
     if (!dependencies.isEmpty()) node.set("dependencies", dependencies);
@@ -376,7 +388,28 @@ public class EntityVersionRecorder {
 
   private static boolean sameState(JsonNode values, EntityTypeVersion pin, Entity entity) {
     return pin.getId().equals(entity.getEntityTypeVersion().getId())
-        && values.equals(BY_VALUE, entity.getValues());
+        && withoutRunFields(values).equals(BY_VALUE, withoutRunFields(entity.getValues()));
+  }
+
+  private static JsonNode withoutRunFields(JsonNode values) {
+    if (!(values instanceof ObjectNode object)) return values == null ? null : values.deepCopy();
+    var copy = object.deepCopy();
+    copy.remove(RUN_FIELDS);
+    return copy;
+  }
+
+  /**
+   * Strips run fields from a recorded aggregate tree before comparing, so snapshots recorded by an
+   * earlier release that still included them compare equal to the current run-field-free tree.
+   */
+  private static JsonNode withoutRunFieldsInTree(JsonNode node) {
+    if (!(node instanceof ObjectNode object)) return node;
+    var copy = object.deepCopy();
+    if (copy.get("values") instanceof ObjectNode values) values.remove(RUN_FIELDS);
+    for (var children : List.of("parts", "mapped"))
+      if (copy.get(children) instanceof ArrayNode array)
+        for (var i = 0; i < array.size(); i++) array.set(i, withoutRunFieldsInTree(array.get(i)));
+    return copy;
   }
 
   private EntityVersion append(
@@ -389,8 +422,9 @@ public class EntityVersionRecorder {
     var snapshot = new EntityVersion();
     snapshot.setEntity(entity);
     snapshot.setVersion(previousNumber + 1);
-    // A copy, because JsonNode is mutable and the snapshot must not move with the live entity.
-    snapshot.setValues(values.deepCopy());
+    // A copy without run results, because JsonNode is mutable and a snapshot records authored state
+    // rather than operational run outcomes.
+    snapshot.setValues(withoutRunFields(values));
     snapshot.setEntityTypeVersion(pin);
     snapshot.setPreviousVersionId(previousId);
     snapshot.setCreatedAt(Instant.now());

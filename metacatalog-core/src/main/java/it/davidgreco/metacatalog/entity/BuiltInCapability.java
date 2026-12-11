@@ -159,8 +159,10 @@ public enum BuiltInCapability {
 
   /**
    * Every field a run of any capability writes: each capability's status and result, and its grants
-   * where it has them. These are the only values a frozen copy of a past aggregate version accepts,
-   * and the ones stripped from a past version when it is frozen, so a copy's run results are always
+   * where it has them. Because they record operational outcomes rather than authored state, changes
+   * limited to these fields never record a new entity or aggregate version and are omitted from
+   * recorded snapshots; they are also the only values a frozen copy of a past aggregate version
+   * accepts, and are stripped from older snapshots when frozen so a copy's run results are always
    * its own.
    *
    * @return the names of the fields written by runs

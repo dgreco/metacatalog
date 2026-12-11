@@ -1332,7 +1332,8 @@ paths:
       description: >
         Returns the version history of an entity whose type carries the built-in Versionable
         trait, oldest first. Every version has a snapshot, the current one included, so the last
-        element always equals the live entity. An entity that has never been versioned returns an
+        element always equals the live entity apart from capability run results. An entity that has
+        never been versioned returns an
         empty list. Snapshots cannot be changed. Past versions can be deleted, one at a time or
         all at once, and the whole history is deleted together with the entity. Every past
         version of an aggregate root also has a frozen copy, a runnable aggregate whose root is
@@ -1462,8 +1463,9 @@ paths:
       description: >
         Deletes one past version and relinks the version chain around it; version numbers are not
         reused. The current version cannot be deleted. The version's frozen copy is deleted with
-        it, unless a remaining version shares that copy (consecutive versions that differ only in
-        run results share one). Refused while an entity of the copy is still PROVISIONED or
+        it, unless a remaining version shares that copy (consecutive versions recorded by an
+        earlier release that differ only in run results share one). Refused while an entity of the
+        copy is still PROVISIONED or
         AUTHORIZED.
       operationId: deleteEntityVersion
       parameters:
@@ -2714,7 +2716,8 @@ components:
           description: >
             The entity's current version number, present only once the entity has been versioned
             because its type carries the built-in Versionable trait. Starts at 1 and is bumped on
-            every change to the values; see GET /entity/{id}/versions for the history.
+            every authored change to the values (capability run results excluded); see
+            GET /entity/{id}/versions for the history.
         frozenVersionOf:
           type: string
           readOnly: true

@@ -258,13 +258,11 @@ class FrozenVersionProvisioningTests extends CommonServiceTestingSupport {
   }
 
   /**
-   * Every status a resource's task writes records a version of a versionable root, and every
-   * version is followed by a freeze in transactions of its own. Tasks run in parallel, so a large
-   * aggregate has many freezes at once; they must neither starve the connection pool nor fail the
-   * run.
+   * Tasks run in parallel across a large versionable aggregate write their statuses concurrently
+   * without starving the connection pool, recording spurious versions or freezing extra copies.
    */
   @Test
-  void aParallelRunOnALargeVersionableAggregateFreezesWithoutStarving() {
+  void aParallelRunOnALargeVersionableAggregateRecordsNoExtraVersions() {
     model();
     var types = bean(EntityTypeService.class);
     var entityService = bean(EntityService.class);
@@ -313,15 +311,135 @@ class FrozenVersionProvisioningTests extends CommonServiceTestingSupport {
       Assertions.assertEquals("PROVISIONED", status(entityService, rootId));
       Assertions.assertTrue(seconds < 20, "the run took " + seconds + "s");
       var versions = entityService.listVersions(rootId);
-      // v1 the creation, v2 the rename: two copies. Every version after them only adds run
-      // results, so they all share v2's copy.
-      var copies =
-          versions.subList(0, versions.size() - 1).stream()
-              .map(it.davidgreco.metacatalog.entity.EntityVersion::getFrozenRootId)
-              .distinct()
-              .toList();
-      Assertions.assertEquals(2, copies.size(), copies.toString());
-      Assertions.assertFalse(copies.contains(null), "every past version has a copy");
+      // v1 the creation (frozen), v2 the rename (current live aggregate): the 12 resource status
+      // writes and the root status write add no versions and freeze no second copy.
+      Assertions.assertEquals(2, versions.size(), versions.toString());
+      Assertions.assertNotNull(versions.getFirst().getFrozenRootId(), "v1 has its frozen copy");
+      Assertions.assertNull(versions.getLast().getFrozenRootId(), "v2 is still the live aggregate");
+    } finally {
+      taskManager.unregisterTaskFactory("FpResource");
+    }
+  }
+
+  /**
+   * Provisioning, authorizing, rejecting and unprovisioning a live versionable asset — failed runs
+   * included — record operational outcomes, not edits to the asset: its version does not move until
+   * an authored value, part or link actually changes, and the snapshot recorded then carries no
+   * leftover run results.
+   */
+  @Test
+  void lifecycleRunsOnAVersionableAssetDoNotIncreaseItsVersion() {
+    model();
+    var types = bean(EntityTypeService.class);
+    if (!types.exists("FpAsset")) {
+      types.create(
+          "FpAsset",
+          List.of(BuiltInTraits.ASSET, BuiltInTraits.VERSIONABLE),
+          Optional.empty(),
+          NAME_SCHEMA);
+    }
+    var entityService = bean(EntityService.class);
+    var aggregateService = bean(AggregateService.class);
+    var taskManager = bean(TaskManager.class);
+    var procedureExecutor = bean(ProcedureExecutor.class);
+
+    var live =
+        (AggregateService.Aggregate)
+            aggregateService.create(
+                new AggregateService.Aggregate(
+                    entity(
+                        types,
+                        "FpAsset",
+                        """
+                        { "name": "asset-v1",
+                          "principals": [ { "id": "analysts", "type": "GROUP" } ],
+                          "permissions": [ { "name": "READ" } ],
+                          "grants": [ { "principals": ["analysts"], "permissions": ["READ"] } ] }"""),
+                    List.of(
+                        new AggregateService.Aggregate(
+                            entity(types, "FpPort", "{\"name\":\"ap1\"}"), List.of()))));
+    var rootId = live.entity().getId();
+    var resource = resourceLabelled("ap1-res");
+    Assertions.assertEquals(1, entityService.read(rootId).getVersion());
+    Assertions.assertEquals(1, entityService.listVersions(rootId).size());
+
+    var failNext = new java.util.concurrent.atomic.AtomicBoolean(false);
+    taskManager.registerTaskFactory(
+        "FpResource",
+        entity ->
+            new ProvisioningTask(entity, entityService) {
+              @Override
+              public String provision() {
+                if (failNext.get()) throw new ServiceError("boom");
+                return "ok";
+              }
+
+              @Override
+              public String unprovision() {
+                return "ok";
+              }
+
+              @Override
+              public String authorize() {
+                return "ok";
+              }
+
+              @Override
+              public String reject() {
+                return "ok";
+              }
+            });
+    try {
+      procedureExecutor.executeProcedure(
+          ProvisioningTask.Operation.PROVISION.procedureName(), rootId);
+      Assertions.assertEquals("PROVISIONED", status(entityService, rootId));
+      Assertions.assertEquals("PROVISIONED", status(entityService, resource.getId()));
+      Assertions.assertEquals(1, entityService.read(rootId).getVersion());
+      Assertions.assertEquals(1, entityService.listVersions(rootId).size());
+
+      procedureExecutor.executeProcedure(
+          ProvisioningTask.Operation.AUTHORIZE.procedureName(), rootId);
+      Assertions.assertEquals("AUTHORIZED", status(entityService, rootId, AUTHORIZATION));
+      Assertions.assertEquals("AUTHORIZED", status(entityService, resource.getId(), AUTHORIZATION));
+      Assertions.assertNotNull(
+          entityService.read(resource.getId()).getValues().get("effectiveGrants"));
+      Assertions.assertEquals(1, entityService.read(rootId).getVersion());
+      Assertions.assertEquals(1, entityService.listVersions(rootId).size());
+
+      procedureExecutor.executeProcedure(ProvisioningTask.Operation.REJECT.procedureName(), rootId);
+      Assertions.assertEquals("REJECTED", status(entityService, rootId, AUTHORIZATION));
+      Assertions.assertEquals("REJECTED", status(entityService, resource.getId(), AUTHORIZATION));
+      Assertions.assertEquals(1, entityService.read(rootId).getVersion());
+      Assertions.assertEquals(1, entityService.listVersions(rootId).size());
+
+      procedureExecutor.executeProcedure(
+          ProvisioningTask.Operation.UNPROVISION.procedureName(), rootId);
+      Assertions.assertEquals("UNPROVISIONED", status(entityService, rootId));
+      Assertions.assertEquals("UNPROVISIONED", status(entityService, resource.getId()));
+      Assertions.assertEquals(1, entityService.read(rootId).getVersion());
+      Assertions.assertEquals(1, entityService.listVersions(rootId).size());
+
+      failNext.set(true);
+      Assertions.assertThrows(
+          ServiceError.class,
+          () ->
+              procedureExecutor.executeProcedure(
+                  ProvisioningTask.Operation.PROVISION.procedureName(), rootId));
+      Assertions.assertEquals("FAILED", status(entityService, rootId));
+      Assertions.assertEquals("FAILED", status(entityService, resource.getId()));
+      Assertions.assertEquals(1, entityService.read(rootId).getVersion());
+      Assertions.assertEquals(1, entityService.listVersions(rootId).size());
+
+      // An actual edit to the asset advances it to v2, freezes v1, and keeps run fields on the
+      // live entities while leaving them out of the recorded v2 snapshot.
+      entityService.update(live.elements().getFirst().entity().getId(), "{\"name\":\"ap2\"}");
+      Assertions.assertEquals(2, entityService.read(rootId).getVersion());
+      var versions = entityService.listVersions(rootId);
+      Assertions.assertEquals(2, versions.size());
+      Assertions.assertNotNull(versions.getFirst().getFrozenRootId());
+      Assertions.assertFalse(versions.getLast().getValues().has("provisioningStatus"));
+      Assertions.assertFalse(versions.getLast().getValues().has("authorizationStatus"));
+      Assertions.assertEquals("FAILED", status(entityService, rootId));
     } finally {
       taskManager.unregisterTaskFactory("FpResource");
     }

@@ -314,6 +314,106 @@ class AggregateVersioningTests extends CommonServiceTestingSupport {
     assertEquals(List.of("first", "second"), partNames(versions.getLast()));
   }
 
+  /**
+   * Capability run results ({@code provisioningStatus}, {@code authorizationStatus}, {@code
+   * effectiveGrants}, …) are operational outcomes rather than authored edits: writing them onto a
+   * resource or an asset root records no version, and when a real edit later records one, its
+   * snapshot carries no run fields while the live entities keep theirs.
+   */
+  @Test
+  void runFieldWritesDoNotRecordVersionsAndAreExcludedFromSnapshots() {
+    model();
+    if (!entityTypeService().exists("AvAssetRoot")) {
+      entityTypeService()
+          .create(
+              "AvAssetRoot",
+              List.of(BuiltInTraits.ASSET, BuiltInTraits.VERSIONABLE),
+              Optional.empty(),
+              NAME_SCHEMA);
+      entityTypeService()
+          .create("AvAssetPart", List.of("AvPartTrait"), Optional.empty(), NAME_SCHEMA);
+      entityTypeService()
+          .create(
+              "AvAssetResource",
+              List.of(BuiltInTraits.PROVISIONABLE_RESOURCE, BuiltInTraits.AUTHORIZABLE_RESOURCE),
+              Optional.empty(),
+              """
+              { "type": "object", "properties": { "label": { "type": "string" } } }""");
+      getApplicationContext()
+          .getBean(MappingService.class)
+          .create(
+              "AvAssetPart",
+              "AvAssetResource",
+              "{\"label\": \"#source.getValue('$.name').asText() + '-res'\"}",
+              List.of());
+    }
+    var root = new Entity(entityTypeService().read("AvAssetRoot"), json("{\"name\":\"asset\"}"));
+    var part = new Entity(entityTypeService().read("AvAssetPart"), json("{\"name\":\"port\"}"));
+    var asset =
+        (AggregateService.Aggregate)
+            aggregateService()
+                .create(
+                    new AggregateService.Aggregate(
+                        root, List.of(new AggregateService.AggregateElement(part))));
+    var rootId = asset.entity().getId();
+    var query = "$ ? (@.label == \"port-res\")";
+    org.awaitility.Awaitility.await()
+        .atMost(org.awaitility.Durations.TEN_SECONDS)
+        .until(() -> entityService().list("AvAssetResource", query).size() == 1);
+    var resource = entityService().list("AvAssetResource", query).getFirst();
+    assertEquals(1, versions(asset).size());
+
+    entityService()
+        .updateValues(
+            resource.getId(),
+            """
+            { "label": "port-res",
+              "provisioningStatus": "PROVISIONED",
+              "provisioningResult": "ok",
+              "authorizationStatus": "AUTHORIZED",
+              "authorizationResult": "granted",
+              "effectiveGrants": [] }""");
+    entityService()
+        .updateValues(
+            rootId,
+            """
+            { "name": "asset",
+              "provisioningStatus": "PROVISIONED",
+              "provisioningResult": "ok",
+              "authorizationStatus": "AUTHORIZED",
+              "authorizationResult": "granted" }""");
+
+    assertEquals(1, entityService().read(rootId).getVersion());
+    assertEquals(1, versions(asset).size());
+
+    // A no-op write on a part still records nothing, even though run fields and derived entities
+    // changed since v1 was taken.
+    entityService().update(partId(asset, 0), "{\"name\":\"port\"}");
+    assertEquals(1, versions(asset).size());
+
+    // An actual edit records v2, leaving the run fields on the live entities but out of v2's
+    // snapshot.
+    entityService().update(partId(asset, 0), "{\"name\":\"port-2\"}");
+    var recorded = versions(asset);
+    assertEquals(2, recorded.size());
+    var v2 = recorded.getLast();
+    assertTrue(
+        it.davidgreco.metacatalog.entity.BuiltInCapability.runFields().stream()
+            .noneMatch(v2.getValues()::has),
+        v2.getValues().toString());
+    assertTrue(
+        it.davidgreco.metacatalog.entity.BuiltInCapability.runFields().stream()
+            .noneMatch(v2.getAggregate().get("values")::has),
+        v2.getAggregate().toString());
+    var v2ResourceValues = v2.getAggregate().get("parts").get(0).get("mapped").get(0).get("values");
+    assertTrue(
+        it.davidgreco.metacatalog.entity.BuiltInCapability.runFields().stream()
+            .noneMatch(v2ResourceValues::has),
+        v2ResourceValues.toString());
+    assertEquals(
+        "PROVISIONED", entityService().read(rootId).getValues().get("provisioningStatus").asText());
+  }
+
   @Test
   void severalChangesInOneTransactionRecordOneVersion() {
     var aggregate = aggregate("batched");
